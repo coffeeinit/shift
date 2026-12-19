@@ -1,0 +1,1679 @@
+#!/usr/bin/perl -T
+# Copyright (C) 2012-2021 United States Government as represented by the
+# Administrator of the National Aeronautics and Space Administration
+# (NASA). All Rights Reserved.
+# Distributed under the NASA Open Source Agreement (NOSA), version 1.3.
+# See LICENSE for the full text. Trimmed and modernized by CoffeeInit.
+use v5.36; # feature bundle; target runtime Perl 5.44
+use strict;
+use Cwd qw(abs_path);
+use Fcntl qw(:DEFAULT :mode);
+use File::Basename;
+use File::Path;
+use File::Spec;
+use File::Temp qw(tempfile);
+use Getopt::Long qw(:config bundling no_auto_abbrev no_ignore_case require_order);
+use IO::File;
+use IO::Handle;
+use IO::Socket::INET;
+# use embedded IPC::Open3 since versions prior to perl 5.14.0 are buggy
+require IPC::Open3;
+use List::Util qw(first min);
+use MIME::Base64;
+use POSIX;
+use Socket qw(IPPROTO_TCP TCP_NODELAY);
+use Symbol qw(gensym);
+use Sys::Hostname;
+use Text::ParseWords;
+
+our $VERSION = 8.1;
+
+# do not die when receiving sigpipe
+$SIG{PIPE} = 'IGNORE';
+# untaint path
+$ENV{PATH} = "/bin:/usr/bin:/usr/local/bin:/sbin:/usr/sbin:/usr/local/sbin";
+# untaint insecure environment variables
+delete $ENV{$_} foreach (qw(BASH_ENV CDPATH ENV IFS));
+
+# make sure user can read, write, execute/traverse files/dirs
+# make sure root transfers do not inadvertently expose files
+umask ($< == 0 ? 077 : 077 & umask);
+
+my %perl;
+$perl{ssl} = eval 'use IO::Socket::SSL; 1';
+# need threads and version of Thread::Queue/Semaphore from perl >= 5.10.1
+$perl{threads} = eval 'require 5.010_001; use threads; use Thread::Queue; use Thread::Semaphore; 1';
+
+my %opts = (
+    'buffer' => 4194304,
+    'buffer-size' => 4,
+    'hash-type' => "md5",
+    'ports' => "50000:51000",
+    'split-size' => 1024,
+    'streams' => 4,
+    'threads' => 4,
+    'window' => 4194304,
+);
+my $cmd = shift @ARGV;
+
+# parse options and perform corresponding command
+if (!$cmd) {
+    die "Invalid command\n";
+} elsif ($cmd eq 'chattr') {
+    die "Invalid options\n" if (!GetOptions(\%opts,
+        "buffer=i", "threads=i",
+    ));
+    die "Invalid options\n" if (scalar(@ARGV) > 0);
+    chattr();
+} elsif ($cmd eq 'escape') {
+    if (scalar(@ARGV)) {
+        print escape($_) foreach (@ARGV);
+    } else {
+        while (<STDIN>) {
+            chomp;
+            print escape($_), "\n";
+        }
+    }
+} elsif ($cmd eq 'fadvise') {
+    die "Invalid options\n" if (scalar(@ARGV) > 0);
+    # offload to shift-bin since fadvise does not exist in perl
+    exec("shift-bin");
+} elsif ($cmd eq 'find') {
+    die "Invalid options\n" if (!GetOptions(\%opts,
+        "buffer=i", "create-tar", "dereference|L", "exclude=s@",
+        "extract-tar", "find-files=i", "ignore-times", "include=s@",
+        "newer=s", "older=s", "preserve=s", "recall", "sync", "threads=i",
+    ));
+    die "Invalid options\n" if (scalar(@ARGV) > 0);
+    find();
+} elsif ($cmd eq 'fish') {
+    die "Invalid options\n" if (!GetOptions(\%opts,
+        "buffer-size=i", "hash-type=s", "ports=s", "secure", "split-size=i",
+        "streams=i", "tcp", "verify", "window=i",
+    ));
+    die "Invalid options\n" if (scalar(@ARGV) > 0);
+    $opts{'buffer-size'} <<= 20;
+    fish();
+} elsif ($cmd eq 'mount') {
+    die "Invalid options\n" if (scalar(@ARGV) > 0);
+    mount();
+} elsif ($cmd eq 'sum') {
+    die "Invalid options\n" if (!GetOptions(\%opts,
+        "buffer-size=i", "c", "hash-type=s", "split-size=i", "threads=i",
+    ));
+    die "Invalid options\n" if (!$opts{c});
+    my ($type, $bits) = split(/_/, $opts{'hash-type'});
+    # untaint arguments
+    $type = $1 if ($type =~ /(.*)/);
+    $bits = $1 if ($bits =~ /(.*)/s);
+    my $mod = "Digest::" . uc($type);
+    $opts{hash_ctx} = eval "require $mod; $mod->new($bits)";
+    $opts{hash_size} = length $opts{hash_ctx}->hexdigest;
+    sum();
+} elsif ($cmd eq 'unescape') {
+    if (scalar(@ARGV)) {
+        print unescape($_) foreach (@ARGV);
+    } else {
+        while (<STDIN>) {
+            chomp;
+            print unescape($_), "\n";
+        }
+    }
+}
+
+################
+#### buffer ####
+################
+# write output in blocks for efficiency
+my $buf4;
+sub buffer {
+    my ($text, $file) = @_;
+    $opts{text_buf} .= $text;
+    $opts{file_buf} .= $file;
+    if (($opts{text_buf} || $opts{file_buf}) &&
+            (!defined $text || length $opts{text_buf} >= $opts{buffer} ||
+            length $opts{file_buf} >= $opts{buffer})) {
+        $buf4->down if ($perl{threads} && $opts{threads} > 1);
+        if ($opts{text_buf} && (!defined $text ||
+                length $opts{text_buf} >= $opts{buffer})) {
+            print $opts{text_buf};
+            STDOUT->flush;
+            delete $opts{text_buf};
+        }
+        if ($opts{file_buf} && (!defined $text ||
+                length $opts{file_buf} >= $opts{buffer})) {
+            print {$opts{dmfh}} $opts{file_buf};
+            $opts{dmfh}->flush;
+            delete $opts{file_buf};
+        }
+        $buf4->up if ($perl{threads} && $opts{threads} > 1);
+    }
+}
+
+################
+#### chattr ####
+################
+# set given attr of files given on STDIN to given value(s) and output ok/error
+sub chattr {
+    # check for existence of commands
+    foreach my $bin (qw(fallocate lfs setfacl setfattr shift-bin)) {
+        $opts{have}->{$bin} = first {-x "$_/$bin"} (split(/:/, $ENV{PATH}));
+    }
+
+    my ($q, @threads);
+    if ($perl{threads} && $opts{threads} > 1) {
+        $q = Thread::Queue->new;
+        # mutual exclusion for stdout
+        $buf4 = Thread::Semaphore->new(1);
+        my $run4 = Thread::Semaphore->new(1 - $opts{threads});
+        @threads = map {threads->create(sub {
+            $opts{fhpid} = open3_run([undef, undef, -1], "shift-bin")
+                if ($opts{have}->{'shift-bin'});
+            $run4->up;
+            chattr1($_) while (defined ($_ = $q->dequeue));
+            buffer();
+            open3_wait($opts{fhpid}) if (defined $opts{fhpid});
+        })} (1 .. $opts{threads});
+        # wait until threads run shift-bin or else random deadlocks occur
+        foreach (@threads) {
+            # avoid deadlock on threads that never ran
+            $run4->up if (!$_);
+        }
+        $run4->down;
+    } else {
+        # offload to shift-bin for more efficient processing if possible
+        exec("shift-bin") if ($opts{have}->{'shift-bin'});
+    }
+
+    while (<STDIN>) {
+        chomp;
+        next if (!$_);
+        if (first {defined($_)} @threads) {
+            $q->enqueue($_);
+        } else {
+            # handle personally if single-threaded or threads never ran
+            chattr1($_);
+        }
+    }
+    if (first {defined($_)} @threads) {
+        # force threads to exit
+        $q->enqueue(undef) foreach (@threads);
+        foreach (@threads) {
+            $_->join if ($_);
+        }
+    } else {
+        buffer();
+    }
+}
+
+#################
+#### chattr1 ####
+#################
+# set attrs of a single file
+sub chattr1 {
+    my $line = shift;
+    my ($cmd, $file, $attrs) = split(/\s+/, $line, 3);
+    # short circuit if command not available
+    return if (!defined $opts{fhpid} && !$opts{have}->{$cmd});
+    # untaint arguments
+    $cmd = $1 if ($cmd =~ /(.*)/);
+    $file = $1 if ($file =~ /(.*)/s);
+    $attrs = $1 if ($attrs =~ /(.*)/);
+    my $ufile = unescape($file);
+
+    # make sure parent directory exists
+    my $dir = $ufile =~ s/\/$// ? $ufile : dirname($ufile);
+    eval {mkpath($dir)};
+
+    if (defined $opts{fhpid}) {
+        $opts{fhpid}->[0]->print($line . "\n");
+        my $text = $opts{fhpid}->[1]->getline;
+        buffer($text);
+    } else {
+        my ($cin, @copts, $in, $out);
+        if ($cmd eq 'fallocate') {
+            @copts = ("-n", "-l", unescape($attrs), $ufile);
+        } elsif ($cmd eq 'setstripe') {
+            $cmd = "lfs";
+            my ($count, $size, $pool) = split(/\s+/, $attrs);
+            $count = 0 if (!$count);
+            $size = 0 if (!$size);
+            @copts = ("setstripe", "-c", $count, "-S", $size, $ufile);
+            splice(@copts, -1, 0, "-p", $pool) if ($pool);
+        } elsif ($cmd eq 'setfacl') {
+            $attrs =~ s/,/\n/g;
+            $cin = unescape($attrs);
+            @copts = ("-M-", $ufile);
+        } elsif ($cmd eq 'setfattr') {
+            $attrs =~ s/,/\n/g;
+            $cin = "# file: $ufile\n" . unescape($attrs);
+            @copts = ("-h", "--restore=-");
+        }
+        my $pid = IPC::Open3::open3($in, $out, $out, $cmd, @copts);
+        print $in $cin if ($cin);
+        close $in;
+        waitpid($pid, 0);
+        if ($?) {
+            my $text;
+            $text .= $_ while (<$out>);
+            $text =~ s/\n/ /g;
+            buffer("$file,", escape($text) . "\n");
+        } else {
+            buffer("$file,ok\n");
+        }
+        close $out;
+    }
+}
+
+################
+#### escape ####
+################
+# return uri-escaped version of given string
+sub escape {
+    my $text = shift;
+    $text =~ s/([^A-Za-z0-9\-\._~\/])/sprintf("%%%02X", ord($1))/eg
+        if (defined $text);
+    return $text;
+}
+
+##############
+#### find ####
+##############
+# output list of files/dirs beneath paths given on STDIN with stat info
+my ($findq, $findb4, $findn4, $findq4);
+sub find {
+    if (!$opts{'extract-tar'}) {
+        # check for existence of various commands
+        foreach my $bin (qw(dmget lfs getfacl getfattr shift-bin)) {
+            $opts{have}->{$bin} = first {-x "$_/$bin"} (split(/:/, $ENV{PATH}));
+        }
+
+        if ($opts{recall} && $opts{have}->{dmget}) {
+            # set up tmp file for recalls in case threads need to access
+            ($opts{dmfh}, $opts{dmtmp}) = tempfile();
+        }
+
+        if ($perl{threads} && $opts{threads} > 1) {
+            $findq = Thread::Queue->new;
+            # number of worker "b's" processing files
+            $findb4 = Thread::Semaphore->new(0);
+            # number of items that have been added to queue
+            $findn4 = Thread::Semaphore->new(1);
+            # number of unprocessed items on queue
+            $findq4 = Thread::Semaphore->new(0);
+            # mutual exclusion for stdout
+            $buf4 = Thread::Semaphore->new(1);
+        } else {
+            # file count used in both single/multi-threaded cases
+            $findn4 = \0;
+            $opts{fhpid} = open3_run([undef, undef, -1], "shift-bin")
+                if ($opts{have}->{'shift-bin'} && ($opts{preserve} == 1 ||
+                        $opts{preserve} =~ /acl|stripe|xattr/));
+        }
+    }
+
+    while (my $line = <STDIN>) {
+        chomp $line;
+        $opts{$_} = undef foreach (qw(srcfs tar_name tar_tell));
+        my @args = split(/\s+/, $line);
+        my $ref = pop @args;
+        while (scalar(@args) > 3) {
+            my $opt = pop @args;
+            $opts{$1} = $2 if ($opt =~ /(\w+)=(\S+)/);
+        }
+        my @uargs = map {unescape($_)} @args;
+        if ($opts{'extract-tar'}) {
+            print "ref $ref\n";
+            # process local tar files
+            find_tar(@uargs);
+        } else {
+            buffer("ref $ref\n");
+            my ($shost, $spath, $dst) = @uargs;
+            my $sdir = dirname($spath);
+            $sdir = "" if ($sdir eq '/');
+            my $ddir = dirname($dst);
+            $ddir = "" if ($ddir eq '/');
+            my $path = [[basename($spath), basename($dst), $ref], $shost, $sdir,
+                $dst, $ddir, $opts{srcfs}];
+            if ($opts{'create-tar'}) {
+                my $tdir = dirname(unescape($opts{tar_name}));
+                $tdir = "" if ($tdir eq '.');
+                $tdir .= "/" if ($tdir && $tdir !~ /\/$/);
+                push(@{$path}, $tdir);
+            }
+            if ($perl{threads} && $opts{threads} > 1) {
+                $findq4->up;
+                $findn4->up;
+                $findq->enqueue($path);
+            } else {
+                find1($path);
+            }
+        }
+    }
+    return if ($opts{'extract-tar'});
+
+    buffer();
+    if ($perl{threads} && $opts{threads} > 1) {
+        my @threads = map {threads->create(sub {
+            $opts{fhpid} = open3_run([undef, undef, -1], "shift-bin")
+                if ($opts{have}->{'shift-bin'} && ($opts{preserve} == 1 ||
+                        $opts{preserve} =~ /acl|stripe|xattr/));
+            while (1) {
+                my $path;
+                if ($findq->can('dequeue_timed')) {
+                    $path = $findq->dequeue_timed(1);
+                } else {
+                    $path = $findq->dequeue_nb;
+                    if (!defined $path) {
+                        # must fake timed dequeue - use thread-safe sleep
+                        select(undef, undef, undef, 1);
+                        $path = $findq->dequeue_nb;
+                    }
+                }
+                if (defined $path) {
+                    $findb4->up;
+                    $findq4->down;
+                    find1($path);
+                    $findb4->down;
+                } elsif (!$$findq4 && !$$findb4) {
+                    buffer();
+                    last;
+                }
+            }
+            open3_wait($opts{fhpid}) if (defined $opts{fhpid});
+        })} (1 .. $opts{threads});
+
+        foreach (@threads) {
+            $_->join if ($_);
+        }
+    } else {
+        open3_wait($opts{fhpid}) if (defined $opts{fhpid});
+    }
+
+    if ($opts{recall} && $opts{have}->{dmget}) {
+        close $opts{dmfh};
+        if (-s $opts{dmtmp}) {
+            # fork to avoid intermittent hangs of dmget
+            my $pid = fork_setsid();
+            if ($pid) {
+                waitpid($pid, 0);
+                delete $opts{dmfh};
+                delete $opts{dmtmp};
+            } else {
+                my $extra = $opts{'create-tar'} ? " -a" : "";
+                # ignore errors since files are automatically retrieved anyway
+                open3_get([$opts{dmtmp}, -1, -1], "dmget -nq$extra");
+                unlink $opts{dmtmp};
+                POSIX::_exit(0);
+            }
+        } else {
+            unlink $opts{dmtmp};
+        }
+    }
+}
+
+###############
+#### find1 ####
+###############
+# output list of files/dirs beneath given paths with stat info
+sub find1 {
+    my $path = shift;
+    my ($file0, $shost, $sdir, $dst, $ddir, $srcfs, $tdir) = @{$path};
+    my $dfile0 = $file0;
+    my ($top, $ref);
+    if (ref $file0) {
+        $top = 1;
+        ($file0, $dfile0, $ref) = @{$file0};
+    }
+    return if ($file0 eq '.' || $file0 eq '..');
+    my $file = "$sdir/$file0";
+
+    my $dmf = $opts{recall} && $opts{have}->{dmget} && $srcfs =~ /,dmf/ ? 1 : 0;
+
+    # dereference before stat
+    $file = abs_path($file) if ($opts{dereference});
+    # always get stat info of real file
+    my @stat = lstat($file);
+    my $mode;
+    if (scalar(@stat) == 0) {
+        $file = "$sdir/$file0" if ($opts{dereference});
+        if ($top) {
+            # escape commas
+            $file =~ s/(,)/sprintf("%%%02X", ord($1))/eg;
+            # return error if original file
+            buffer("$ref:Cannot stat $file\n");
+            return;
+        }
+        # lower level files cannot return errors because there is no way
+        # to back out of previously added operations, so instead a find
+        # op is added, which will succeed/fail on its own when processed
+    } else {
+        $mode = $stat[2];
+        $stat[2] &= 07777;
+
+        # only directories, regular files, and symlinks are supported
+        return if (!S_ISDIR($mode) && !S_ISREG($mode) && !S_ISLNK($mode));
+        # dmf handling for individual files is carried out by transport_dmf
+        $dmf = 0 if ($top && !S_ISDIR($mode));
+    }
+
+    # exclude files (must be before dir processing)
+    if (defined $opts{exclude}) {
+        foreach my $re (@{$opts{exclude}}) {
+            $_ = unescape($re);
+            my $ure = /^\\Q/ ? quotemeta(substr($_, 2)) : $_;
+            return if (eval {$file =~ /$ure/});
+        }
+    }
+
+    my $dh;
+    if (scalar(@stat) == 0 || S_ISDIR($mode)) {
+        # ensure $err defined unless explicitly set to undef
+        my $err = "";
+        if (scalar(@stat) > 0 && (!$opts{dereference} || $top) &&
+                (!defined $opts{'find-files'} ||
+                $$findn4 < $opts{'find-files'})) {
+            # add subdirs of this directory for processing when below limit
+            if (opendir($dh, $file)) {
+                $err = undef;
+                # directory will be processed after parent dir printed
+            } else {
+                $err = "Error opening directory $file\n";
+            }
+            if ($err && $top) {
+                # escape commas
+                $err =~ s/(,)/sprintf("%%%02X", ord($1))/eg;
+                # return error if original file
+                buffer("$ref:$err");
+                return;
+            }
+        }
+        if (defined $err) {
+            # this handles directories as well as lower level stat failures
+            my $line = "args=find," . escape("$shost:$file") . ",";
+            $line .= $opts{'create-tar'} ? escape($dst) . " tar_name=" .
+                escape("$tdir$file0") : escape("$ddir/$dfile0");
+            buffer($line . "\n");
+            return;
+        }
+    }
+
+    # include files
+    if (defined $opts{include}) {
+        my $found;
+        foreach my $re (@{$opts{include}}) {
+            $_ = unescape($re);
+            my $ure = /^\\Q/ ? quotemeta(substr($_, 2)) : $_;
+            next if (eval {$file !~ /$ure/});
+            $found = 1;
+            last;
+        }
+        # must be done both here for files and after dir processing
+        goto FIND_DIR if (!$found);
+    }
+
+    # newer/older files (must be after dir processing)
+    my %ti = ('a' => 8, 'm' => 9, 'c' => 10);
+    if (defined $opts{newer}) {
+        if ($opts{newer} =~ /^([^:]+):(\S+)/) {
+            my ($type, $time) = ($1, $2);
+            $type =~ s/\|/1||/g;
+            $type =~ s/([amc])/$stat[$ti{$1}]>=$time&&/g;
+            $type =~ s/([AMC])/$stat[$ti{lc($1)}]<$time&&/g;
+            $type .= "1";
+            # must be done both here for files and after dir processing
+            goto FIND_DIR if (!eval $type);
+        } elsif ($stat[9] < $opts{newer}) {
+            # must be done both here for files and after dir processing
+            goto FIND_DIR;
+        }
+    }
+    if (defined $opts{older}) {
+        if ($opts{older} =~ /^([^:]+):(\S+)/) {
+            my ($type, $time) = ($1, $2);
+            $type =~ s/\|/1||/g;
+            $type =~ s/([amc])/$stat[$ti{$1}]<$time&&/g;
+            $type =~ s/([AMC])/$stat[$ti{lc($1)}]>=$time&&/g;
+            $type .= "1";
+            # must be done both here for files and after dir processing
+            goto FIND_DIR if (!eval $type);
+        } elsif ($stat[9] >= $opts{older}) {
+            # must be done both here for files and after dir processing
+            goto FIND_DIR;
+        }
+    }
+
+    # resolve uid/gid if possible
+    my $user = $opts{findu}->{$stat[4]};
+    if (!defined $user) {
+        $user = getpwuid($stat[4]);
+        $user = "uid_$stat[4]" if (!$user);
+        $opts{findu}->{$stat[4]} = $user;
+    }
+    my $group = $opts{findg}->{$stat[5]};
+    if (!defined $group) {
+        $group = getgrgid($stat[5]);
+        $group = "gid_$stat[5]" if (!$group);
+        $opts{findg}->{$stat[5]} = $group;
+    }
+    my $attrs = join(",", @stat[2,4,5,8,9],
+        escape($user), escape($group), $stat[7], 512 * $stat[12]);
+
+    my @acls;
+    my @lattrs;
+    my @xattrs;
+    # try to get acls
+    if (($opts{have}->{'shift-bin'} || $opts{have}->{getfacl}) &&
+            !$opts{'create-tar'} &&
+            ($opts{preserve} == 1 || $opts{preserve} =~ /acl/) &&
+            (!$srcfs || $srcfs =~ /,acl/)) {
+        if (defined $opts{fhpid}) {
+            $opts{fhpid}->[0]->print("getfacl $file\n");
+            my $text = $opts{fhpid}->[1]->getline;
+            my @cols = split(/\s+/, $text);
+            push(@acls, $cols[2]) if ($file eq $cols[1] && $cols[-1] eq '0');
+        } else {
+            my $fhpid = open3_run([-1, undef, -1],
+                "getfacl", "-cps",  "--", $file);
+            while (defined $fhpid && defined ($_ = $fhpid->[1]->getline)) {
+                chomp;
+                next if (!$_);
+                push(@acls, escape($_));
+            }
+            open3_wait($fhpid);
+        }
+    }
+
+    # try to get xattrs
+    if (($opts{have}->{'shift-bin'} || $opts{have}->{getfattr}) &&
+            !$opts{'create-tar'} &&
+            ($opts{preserve} == 1 || $opts{preserve} =~ /xattr/) &&
+            (!$srcfs || $srcfs =~ /,xattr/)) {
+        if (defined $opts{fhpid}) {
+            $opts{fhpid}->[0]->print("getfattr $file\n");
+            my $text = $opts{fhpid}->[1]->getline;
+            my @cols = split(/\s+/, $text);
+            push(@xattrs, $cols[2]) if ($file eq $cols[1] && $cols[-1] eq '0');
+        } else {
+            my $fhpid = open3_run([-1, undef, -1],
+                "getfattr", "-dhe", "base64", $file);
+            while (defined $fhpid && defined ($_ = $fhpid->[1]->getline)) {
+                chomp;
+                next if (!$_ || /^\s*#/);
+                push(@xattrs, escape(decode_base64($_)));
+            }
+            open3_wait($fhpid);
+        }
+    }
+
+    # try to get lustre striping
+    if (($opts{have}->{'shift-bin'} || $opts{have}->{lfs}) &&
+            !S_ISLNK($mode) && !$opts{'create-tar'} &&
+            ($opts{preserve} == 1 || $opts{preserve} =~ /stripe/) &&
+            $srcfs =~ /^lustre/) {
+        # ignore symlinks as link to fifo can hang forever
+        if (defined $opts{fhpid}) {
+            $opts{fhpid}->[0]->print("getstripe $file\n");
+            my $text = $opts{fhpid}->[1]->getline;
+            my @cols = split(/\s+/, $text);
+            @lattrs = split(/,/, $cols[2]) if ($file eq $cols[1] && $cols[-1] eq '0');
+        } else {
+            my $fhpid = open3_run([-1, undef, -1],
+                "lfs", "getstripe", "-d", $file);
+            while (defined $fhpid && defined ($_ = $fhpid->[1]->getline)) {
+                $lattrs[0] = $1 if (/stripe_count:\s*(-?\d+)/);
+                $lattrs[1] = $1 if (/stripe_size:\s*(-?\d+)/);
+            }
+            open3_wait($fhpid);
+        }
+    }
+    $lattrs[0] = 0 if (!defined $lattrs[0] && defined $lattrs[1]);
+    $lattrs[1] = 0 if (!defined $lattrs[1] && defined $lattrs[0]);
+
+    # begin log entry
+    my $line;
+    my $index_len = !$opts{'index-tar'} ? 0 : 28 + length("$tdir$file0") +
+        length(sprintf("%7s%7s%9d", $user, $group, $stat[7]));
+    if (S_ISLNK($mode)) {
+        my $ln = readlink($file);
+        $line .= "args=ln," . escape($ln);
+        $index_len += 4 + length($ln);
+    } elsif (S_ISDIR($mode)) {
+        $line .= "args=mkdir";
+    } elsif ($opts{sync}) {
+        $line .= "args=ckattr" . ($opts{'ignore-times'} ? "0" : "") .
+            "," . escape("$shost:$file");
+    } else {
+        $line .= "args=cp," . escape("$shost:$file");
+    }
+    $line .= "," . (escape($opts{'create-tar'} ? $dst : "$ddir/$dfile0"));
+    $line .= " acls=" . join(",", @acls) if (scalar(@acls) > 0);
+    $line .= " xattrs=" . join(",", @xattrs) if (scalar(@xattrs) > 0);
+    $line .= " lustre_attrs=" . join(",", @lattrs) if (scalar(@lattrs) > 0);
+    $line .= " tar_index=$index_len" if ($opts{'index-tar'});
+    $line .= " tar_name=" . escape("$tdir$file0") if ($opts{'create-tar'});
+    $line .= " size=$stat[7] attrs=$attrs\n";
+    buffer($line, !S_ISLNK($mode) && !S_ISDIR($mode) &&
+        $dmf ? $file . "\n" : undef);
+
+    FIND_DIR: if (defined $dh) {
+        # flush buffer to ensure parent dir printed before subdirs
+        buffer();
+        while (readdir $dh) {
+            my $path = [$_, $shost, $file, $dst, "$ddir/$dfile0", $srcfs];
+            push(@{$path}, "$tdir$file0/") if ($opts{'create-tar'});
+            if ($perl{threads} && $opts{threads} > 1 &&
+                    #$findq->pending < $opts{'queue-size'}) {
+                    #$findq->pending < $opts{'threads'}) {
+#TODO: determine what size should go here
+                    $$findq4 < 4 * $opts{threads}) {
+                # only add to queue if not already at capacity
+                $findq4->up;
+                $findn4->up;
+                $findq->enqueue($path);
+            } else {
+                # process now if single threaded or queue at capacity
+                find1($path);
+            }
+        }
+        closedir $dh;
+    }
+}
+
+##################
+#### find_tar ####
+##################
+# output list of files/dirs within given files with stat info
+# based on Tar/Archive::Tar 0.07 by Calle Dybedahl (no license specified)
+sub find_tar {
+    my ($shost, $spath, $dst) = @_;
+    my $src = "$shost:$spath";
+
+    my $fh;
+    $fh = undef if (!open($fh, '<', $spath));
+
+    my $tell = defined $opts{tar_tell} ? $opts{tar_tell} : 0;
+    if (!$fh) {
+        # escape commas
+        $src =~ s/(,)/sprintf("%%%02X", ord($1))/eg;
+        print "Unable to open tar file $src\n";
+        return;
+    } elsif ($tell > 0 && !seek($fh, $tell, 0)) {
+        # escape commas
+        $src =~ s/(,)/sprintf("%%%02X", ord($1))/eg;
+        print "Unable to seek in tar file $src\n";
+        return;
+    }
+    binmode $fh;
+
+    my %real;
+    my ($eof, $err, $head, $nfiles);
+    read($fh, $head, 512);
+    while ((!defined $opts{'find-files'} || $nfiles < $opts{'find-files'}) &&
+            length($head) == 512) {
+        # end of archive is two blocks of 512 but GNU tar uses one sometimes
+        if ($head eq "\0" x 512) {
+            $eof = 1;
+            last;
+        }
+
+        # uid, gid, and size must be 'a' instead of 'A' for base-256 encoding
+        # name, lnk, mgc, unam, gnam, and pfx are 'Z' for trailing whitespace
+        my @attrs = unpack('Z100A8a8a8a12A12A8A1Z100Z6A2Z32Z32A8A8Z155', $head);
+        # name mode uid gid size time sum type lnk mgc ver unam gnam dmj dmn pfx
+        #  0    1    2   3   4    5    6   7    8   9   10  11   12   13  14  15
+
+        # prepend prefix to name
+        if ($attrs[15]) {
+            $attrs[0] = $attrs[15] . "/" . $attrs[0];
+            $attrs[15] = "";
+        }
+        # remove last non-standalone slash
+        $attrs[0] =~ s/(?!^)\/$//;
+
+        if (!$attrs[0]) {
+            # only record error if no progress made
+            if (defined $opts{tar_tell} && $opts{tar_tell} == $tell) {
+                $err = 1;
+                # escape commas
+                $src =~ s/(,)/sprintf("%%%02X", ord($1))/eg;
+                print "Empty file name in tar file $src\n";
+            }
+            last;
+        }
+        # old GNU tar may have space after ustar
+        if ($attrs[9] ne 'ustar' && $attrs[9] ne 'ustar ') {
+            # only record error if no progress made
+            if (defined $opts{tar_tell} && $opts{tar_tell} == $tell) {
+                $err = 1;
+                # escape commas
+                $src =~ s/(,)/sprintf("%%%02X", ord($1))/eg;
+                print "Tar file $src not in supported ustar format\n";
+            }
+            last;
+        }
+
+        # convert octal numeric fields
+        $attrs[$_] = oct($attrs[$_]) foreach (1, 5, 6, 13, 14);
+
+        # handle GNU large uid/gid/size extension (two's-complement base-256)
+        foreach my $i (2 .. 4) {
+            if (substr($attrs[$i], 0, 1) eq "\x80") {
+                my $val = ord(substr($attrs[$i], 1, 1)) & 0xff;
+                for (2 .. ($i == 4 ? 11 : 7)) {
+                    $val <<= 8;
+                    $val |= (ord(substr($attrs[$i], $_, 1)) & 0xff);
+                }
+                $attrs[$i] = $val;
+            } else {
+                $attrs[$i] = oct $attrs[$i];
+            }
+        }
+
+        # validate checksum
+        substr($head, 148, 8) = "        ";
+        if (unpack("%16C*", $head) != $attrs[6]) {
+            # only record error if no progress made
+            if (defined $opts{tar_tell} && $opts{tar_tell} == $tell) {
+                $err = 1;
+                # escape commas
+                $attrs[0] =~ s/(,)/sprintf("%%%02X", ord($1))/eg;
+                print "Invalid tar header checksum for $attrs[0]\n";
+            }
+            last;
+        }
+
+        # handle GNU long names
+        if ($attrs[7] =~ /^[LK]$/) {
+            do {
+                # read next header
+                read($fh, $head, 512);
+                $head = substr($head, 0, $attrs[4]) if ($attrs[4] < 512);
+                # remove the extra byte used for \0
+                $head =~ s/\0$//;
+                $real{$attrs[7]} .= $head;
+                $attrs[4] -= 512;
+            } while ($attrs[4] > 0);
+            # read next header
+            read($fh, $head, 512);
+            next;
+        }
+
+        # find next header
+        my $offset = tell($fh);
+        if (!seek($fh, $attrs[4], 1)) {
+            # only record error if no progress made
+            if (defined $opts{tar_tell} && $opts{tar_tell} == $tell) {
+                $err = 1;
+                # escape commas
+                $src =~ s/(,)/sprintf("%%%02X", ord($1))/eg;
+                print "Unable to seek in tar file $src\n";
+            }
+            last;
+        }
+        my $diff = $attrs[4] % 512;
+        # ignore padding
+        if ($diff != 0 && !seek($fh, 512 - $diff, 1)) {
+            $err = 1;
+            # only record error if no progress made
+            if (defined $opts{tar_tell} && $opts{tar_tell} == $tell) {
+                # escape commas
+                $src =~ s/(,)/sprintf("%%%02X", ord($1))/eg;
+                print "Unable to ignore padding in tar file $src\n";
+            }
+            last;
+        }
+        $tell = $offset + $attrs[4] + ($diff ? 512 - $diff : 0);
+
+        if ($real{L}) {
+            $attrs[0] = $real{L};
+            $real{L} = undef;
+        }
+        if ($real{K}) {
+            $attrs[8] = $real{K};
+            $real{K} = undef;
+        }
+
+        # read next header
+        read($fh, $head, 512);
+
+        # include files
+        if (defined $opts{include}) {
+            my $found;
+            foreach my $re (@{$opts{include}}) {
+                $_ = unescape($re);
+                my $ure = /^\\Q/ ? quotemeta(substr($_, 2)) : $_;
+                next if (eval {$attrs[0] !~ /$ure/});
+                $found = 1;
+                last;
+            }
+            next if (!$found);
+        }
+        # exclude files
+        if (defined $opts{exclude}) {
+            my $found;
+            foreach my $re (@{$opts{exclude}}) {
+                $_ = unescape($re);
+                my $ure = /^\\Q/ ? quotemeta(substr($_, 2)) : $_;
+                next if (eval {$attrs[0] !~ /$ure/});
+                $found = 1;
+                last;
+            }
+            next if ($found);
+        }
+        # newer/older files
+        next if (defined $opts{newer} && $attrs[5] < $opts{newer});
+        next if (defined $opts{older} && $attrs[5] >= $opts{older});
+
+        my $udst = tar_canonpath($attrs[0]);
+        substr($udst, 0, 0) = "/" if ($udst !~ /^\//);
+        $udst = escape($dst . $udst);
+
+        # print operation and stat info separated by commas
+        if ($attrs[7] eq '2') {
+            print "args=ln,", escape($attrs[8]), ",", $udst;
+        } elsif ($attrs[7] eq '5') {
+            print "args=mkdir,", $udst;
+        } elsif ($attrs[7] eq '0') {
+            print "args=cp,", escape($src), ",", $udst;
+        } else {
+            # unsupported file type (e.g. pipes, devices, etc.)
+            next;
+        }
+        print " size=$attrs[4] attrs=", join(",", @attrs[1,2,3,5,5],
+            escape($attrs[11]), escape($attrs[12]), @attrs[4,4]);
+        my $bytes = $offset . "-" . ($offset + $attrs[4]);
+        print " bytes=$bytes tar_bytes=$bytes";
+        print " tar_name=", escape(tar_canonpath($attrs[0])), "\n";
+        $nfiles++;
+    }
+    if (length($head) < 512) {
+        # escape commas
+        $src =~ s/(,)/sprintf("%%%02X", ord($1))/eg;
+        print "Unable to read header at offset $tell in tar file $src\n";
+    } elsif (!$eof && !$err) {
+        # over init limit or error occurred without notification
+        print "args=find,", escape($src), ",", escape($dst), " tar_tell=$tell\n";
+    }
+    close $fh;
+}
+
+##############
+#### fish ####
+##############
+# initiate fish protocol and perform each transfer given on STDIN
+sub fish {
+    $SIG{'CHLD'} = 'IGNORE';
+
+    my $in = \*STDIN;
+    my $out = \*STDOUT;
+    $out->autoflush(1);
+
+    # default is to indicate running
+    my $rc = "### 200";
+    my ($cert, $key, $port, $sock);
+    if ($opts{tcp} && !$perl{threads}) {
+        # indicate that threads are not supported
+        $rc = "### 500 nothread";
+        $opts{tcp} = 0;
+    } elsif ($opts{tcp} && $opts{secure} && !$perl{ssl}) {
+        # indicate that ssl is not supported
+        $rc = "### 500 nossl";
+        $opts{tcp} = 0;
+    } elsif ($opts{tcp}) {
+        my ($port1, $port2) = split(/:/, $opts{ports});
+        foreach (sort {(-1,1)[rand 2]} ($port1..$port2)) {
+            $port = $_;
+            $sock = IO::Socket::INET->new(
+                LocalPort => $port,
+                Listen => $opts{streams},
+                Proto => 'tcp',
+            );
+            last if ($sock);
+        }
+        if (!$sock) {
+            $rc = "### 500 noport";
+            $opts{tcp} = 0;
+        } else {
+            if ($opts{window}) {
+                # this has been observed to be detrimental to performance
+                # in practice so revert to default linux window scaling
+                #$sock->sockopt(SO_RCVBUF, $opts{window});
+                #$sock->sockopt(SO_SNDBUF, $opts{window});
+            }
+            #TODO: de-hardcode 60 second timeout
+            $sock->sockopt(SO_RCVTIMEO, pack('L!L!', +60, 0));
+            $sock->sockopt(SO_SNDTIMEO, pack('L!L!', +60, 0));
+            $sock->setsockopt(IPPROTO_TCP, TCP_NODELAY, 1);
+            $key = "" . rand();
+            my $scert;
+            if ($opts{secure}) {
+                require IO::Socket::SSL::Utils;
+                ($scert, my $skey) = IO::Socket::SSL::Utils::CERT_create(
+                    CA => 1,
+                    purpose => 'server,client',
+                    subject => {CN => $key},
+                );
+                $scert = IO::Socket::SSL::Utils::PEM_cert2string($scert) .
+                    IO::Socket::SSL::Utils::PEM_key2string($skey);
+                (my $fh, $cert) = tempfile();
+                print $fh $scert;
+                close $fh;
+                $scert = " " . escape($scert);
+            }
+            $rc = "$port $key$scert\n$rc";
+        }
+    }
+    $out->write($rc . "\n");
+
+    my @fcmds;
+    while (defined($_ = $in->getline)) {
+        s/^\s+|\s+$//g;
+        next if (!s/^#//);
+        my @args = map {unescape($_)} split(/\s+/);
+        if ($opts{tcp}) {
+            if ($args[0] eq 'exit') {
+                last;
+            } elsif ($args[0] eq 'streams') {
+                $opts{streams} = $args[1];
+            } else {
+                push(@fcmds, [@args]);
+            }
+        } else {
+            return if ($args[0] eq 'exit');
+            fish_io($in, $out, @args);
+        }
+    }
+    return if (!$opts{tcp});
+    require Digest::HMAC;
+    require Digest::SHA::PurePerl;
+
+    my @threads = map {threads->create(sub {
+        my ($tsock, $trc0);
+        $tsock = $sock->accept;
+        if ($opts{secure}) {
+            # this can only be reached if ssl is available
+            IO::Socket::SSL->start_SSL($tsock,
+                SSL_server => 1,
+                SSL_use_cert => 1,
+                SSL_verify_mode => IO::Socket::SSL::SSL_VERIFY_PEER(),
+                SSL_verifycn_name => $key,
+                SSL_hostname => $key,
+                SSL_ca_file => $cert,
+                SSL_cert_file => $cert,
+                SSL_key_file => $cert,
+            );
+        }
+        my $trc = fish_return($tsock, "rinit");
+        my ($nonce, $hmac) = split(/\s+/, $trc);
+        my $my_hmac = Digest::HMAC::hmac_hex($nonce, $key,
+            \&Digest::SHA::PurePerl::sha512);
+
+        if ($hmac ne $my_hmac) {
+            # remote side cannot be authenticated
+            close $tsock;
+            return;
+        }
+        my $nonce2 = "" . rand();
+        my $hmac2 = Digest::HMAC::hmac_hex($nonce . $nonce2, $key,
+            \&Digest::SHA::PurePerl::sha512);
+        $tsock->print($nonce2 . " " . $hmac2 . "\n### 100\n");
+
+        while (1) {
+            my $trc = fish_return($tsock, "rauth");
+            my ($fi, $fi_hmac) = split(/\s+/, $trc);
+            my $my_fi_hmac = Digest::HMAC::hmac_hex($fi . $nonce2++, $key,
+                \&Digest::SHA::PurePerl::sha512);
+            if ($fi_hmac ne $my_fi_hmac) {
+                # remote side cannot be authenticated
+                close $tsock;
+                return;
+            }
+            last if ($fi == -1);
+            fish_io($tsock, $tsock, @{$fcmds[$fi]});
+        }
+        close $tsock;
+    })} (1 .. $opts{streams});
+    foreach (@threads) {
+        $_->join if ($_);
+    }
+    unlink $cert if ($cert);
+    close $sock;
+}
+
+#################
+#### fish_io ####
+#################
+# perform given transfer and return result or return error message in hash
+sub fish_io {
+    my ($in, $out, $cmd, $src, $dst, $size, $len, $off) = @_;
+    my ($err, $file, $fh);
+    if ($cmd !~ /^(?:get|put)$/ || !$src || !$dst) {
+        $err = {error => "Invalid arguments"};
+    } else {
+        # untaint cmd as it taints other things via conditionals
+        $cmd = $1 if ($cmd =~ /(.*)/);
+        $file = $cmd eq 'get' ? $src : $dst;
+        # untaint file
+        $file = $1 if ($file =~ /(.*)/s);
+        $len = (stat $file)[7] if (!defined $len && $cmd eq 'get');
+
+        # create implicit directories
+        eval {mkpath(dirname($file))} if ($cmd eq 'put');
+
+        my $flags = $cmd eq 'get' ? O_RDONLY : O_WRONLY | O_CREAT;
+        $flags |= O_TRUNC if (!defined $off && $cmd eq 'put');
+        $fh = IO::File->new($file, $flags);
+        if (!defined $fh) {
+            $err = {error => "Error opening $file: $!"};
+        } elsif (defined $off && !$fh->seek($off, 0)) {
+            $fh->close;
+            $err = {error => "Error seeking $file: $!"};
+        }
+    }
+    if ($err) {
+        # remove cr/lf so doesn't interfere with protocol
+        $err->{error} =~ s/[\n\r]//g;
+        $out->write("### 500 $err->{error}\n");
+    } else {
+        $out->write("$len\n") if ($cmd eq 'get');
+        $out->write("### 100\n");
+    }
+    my $rc = fish_return($in, "ropen");
+    return (ref $err ? $err : $rc) if (ref $err || ref $rc);
+    $len = $rc if ($cmd eq 'put');
+    $rc = undef;
+    my $wlen = $len;
+
+    my $sopts = !$opts{verify} || $cmd ne 'get' ? 0 :
+        verify_init(length => $len);
+    my $nbytes = $opts{'buffer-size'};
+    while ($len > 0) {
+        $nbytes = $len if ($len < $nbytes);
+        if ($cmd eq 'put') {
+            $rc = fish_return($in, "rcopy $len");
+            if (ref $rc) {
+                $fh->close;
+                return $rc;
+            }
+        }
+        my $buf;
+        my $n = $cmd eq 'put' ?
+            $in->read($buf, $nbytes) : $fh->sysread($buf, $nbytes);
+        last if ($n < $nbytes);
+        $out->write("### 200\n") if ($cmd eq 'get');
+        my $wn = $cmd eq 'put' ? $fh->syswrite($buf) : $out->write($buf);
+        $len -= $n;
+        # write() only returns ok/fail and not size like read()
+        $wlen -= $cmd eq 'put' ? $wn : ($wn ? $n : 0);
+        verify_buffer($sopts, $buf, $sopts->{length} - $len)
+            if ($opts{verify} && $cmd eq 'get');
+    }
+    $fh->close;
+
+    if ($len + $wlen > 0) {
+        my $io = $len ? "read" : "writ";
+        $rc = {error => "Error ${io}ing $file: $!"};
+        # remove cr/lf so doesn't interfere with protocol
+        $rc->{error} =~ s/[\n\r]//g;
+        $out->write("### 500 $rc->{error}\n");
+        fish_return($in, "r$io");
+    } else {
+        if ($cmd eq 'put' && defined $size && $size != -1 &&
+                $len + $off == $size && (stat $dst)[7] > $size) {
+            # truncate dst if last split
+            truncate($dst, $size);
+        }
+        if ($opts{verify} && $cmd eq 'get') {
+            $out->write("### 500 \\H" . verify_buffer_end($sopts, $src, $off) . "\n");
+        } else {
+            $out->write("### 200\n");
+        }
+        $rc = fish_return($in, "rexit");
+    }
+    return $rc;
+}
+
+#####################
+#### fish_return ####
+#####################
+# parse fish return values and return text or return error message in hash
+sub fish_return {
+    my $in = shift;
+    my $msg = shift;
+    my $text;
+    while (defined($_ = $in->getline)) {
+        if (/^###\s+(\d+)\s*(.*)/) {
+            if ($1 != 200 && $1 != 100) {
+                return {error => $2};
+            } else {
+                $text =~ s/\s+$//;
+                return $text;
+            }
+        } else {
+            $text .= $_;
+        }
+    }
+    return {error => "Invalid protocol return ($msg)"};
+}
+
+#####################
+#### fork_setsid ####
+#####################
+sub fork_setsid {
+    my $pid = fork;
+    if (!$pid) {
+        close STDIN;
+        close STDOUT;
+        close STDERR;
+        setsid;
+        open(STDIN, "</dev/null");
+        open(STDOUT, ">/dev/null");
+        open(STDERR, ">/dev/null");
+        POSIX::_exit(0) if (fork);
+    }
+    return $pid;
+}
+
+##############
+#### fqdn ####
+##############
+# return fully qualified version of given host name
+sub fqdn {
+    my $host = shift;
+    if ($host =~ /^\d+\.\d+\.\d+\.\d+$/) {
+        my $name = gethostbyaddr(inet_aton($host), AF_INET);
+        $host = $name if ($name);
+    } elsif (wantarray) {
+        # resolve from name to ip back to name to normalize multiple aliases
+        my %names;
+        my ($n, $a, $t, $l, @addrs) = gethostbyname($host);
+        foreach my $addr (@addrs) {
+            my $name = gethostbyaddr($addr, AF_INET);
+            $names{$name} = 1 if ($name);
+        }
+        return keys(%names);
+    } else {
+        # resolve from name to ip back to name to normalize multiple aliases
+        my $ip = gethostbyname($host);
+        if ($ip) {
+            my $name = gethostbyaddr($ip, AF_INET);
+            $host = $name if ($name);
+        }
+    }
+    return wantarray ? ($host) : $host;
+}
+
+###############
+#### mount ####
+###############
+# output the set of remotely mounted file systems
+sub mount {
+    my $host = fqdn(hostname);
+    my %mnt = (
+        host => $host,
+        args => "mount",
+    );
+
+    my %fstab;
+    if (open(FILE, "/etc/fstab")) {
+        while (<FILE>) {
+            s/^\s+|\s+$//g;
+            next if (/^#/);
+            my ($dev, $local, $type) = split(/\s+/);
+            next if (!$type);
+            $fstab{$local} = [$dev, $type];
+        }
+        close FILE;
+    }
+
+    # check for existence of getfacl
+    my $acl = first {-x "$_/getfacl"} (split(/:/, $ENV{PATH}));
+    # gather file system information from mount
+    my $fhpid = open3_run([-1, undef, -1], "mount");
+    while (defined $fhpid && defined ($_ = $fhpid->[1]->getline)) {
+        $mnt{opts} = /[\(,]ro[\),]/ ? "ro" : "rw";
+        # acl support is the default unless explicitly disabled
+        $mnt{opts} .= ",acl" if (/[\(,]acl[\),]/ || $acl && !/[\(,]noacl[\),]/);
+        $mnt{opts} .= ",dmf" if (/[\(,](dmapi|dmi|xdsm)[\),]/);
+        $mnt{opts} .= ",xattr" if (/[\(,]user_xattr[\),]/);
+        #TODO: need to escape local and remote?
+        (my $dev, $mnt{local}, my $type) = ($1, $2, $3)
+            if (/(\S+)\s+on\s+(\S+)\s+type\s+(\S+)/);
+        if ($mnt{local}) {
+            if ($dev eq 'systemd-1') {
+                # systemd mounts must be read from fstab
+                my $fstab = $fstab{$mnt{local}};
+                ($dev, $type) = ($fstab->[0], $fstab->[1]);
+                next if (!$type);
+            }
+            # try to avoid NFS hangs by resolving dir but not base
+            my ($base, $dir) = fileparse($mnt{local});
+            $dir = abs_path($dir);
+            $dir =~ s/\/$//;
+            $mnt{local} = "$dir/$base";
+        }
+        if (/server_list=\(([^\)]+)\)/) {
+            # cxfs appears as xfs but with server_list set
+            $mnt{servers} = join("|", map {fqdn($_)} split(/,/, $1));
+            $mnt{remote} = $mnt{local};
+            $type = "cxfs";
+        } elsif ($dev =~ /^(\S+):([^:]+)$/) {
+            # typical form for nfs
+            $mnt{remote} = $2;
+            $mnt{servers} = $1;
+            # lustre may have extra @id and multiple colon-separated servers
+            $mnt{servers} =~ s/@\w*//g;
+            # lustre may have both commas and colons in @kfi forms
+            $mnt{servers} = join("|", map {fqdn($_)} split(/[:,]/, $mnt{servers}));
+        } elsif ($type eq 'gpfs') {
+            # gpfs servers do not appear in mount output so read config
+            if (open(FILE, "/var/mmfs/gen/mmfs.cfg")) {
+                while (<FILE>) {
+                    s/^\s+|\s+$//g;
+                    if (/^clustername\s+(\S+)/i) {
+                        $mnt{servers} = $1;
+                        $mnt{remote} = "/$dev";
+                        last;
+                    }
+                }
+                close FILE;
+            }
+            next if (!$mnt{servers});
+        } elsif ($mnt{opts} =~ /,dmf/) {
+            # always report dmf file systems even if local
+            $mnt{servers} = $mnt{host};
+            $mnt{remote} = $mnt{local};
+        } else {
+            # ignore local file systems
+            next;
+        }
+        $mnt{opts} = "$type,$mnt{opts}";
+        # ensure servers are in same order across all hosts
+        $mnt{servers} = join("|", sort(split(/\|/, $mnt{servers})));
+        # print hash in single line with space-separated key=val form
+        print join(" ", map {"$_=$mnt{$_}"} sort(keys(%mnt))), "\n";
+    }
+    open3_wait($fhpid);
+
+    # check if host under PBS control
+    my $pbs;
+    $fhpid = open3_run([-1, undef, -1], "ps -uroot -ocommand");
+    while (defined $fhpid && defined ($_ = $fhpid->[1]->getline)) {
+        if (/(?:^|\/)pbs_mom(?:\s|$)/) {
+            $pbs = 1;
+            last;
+        }
+    }
+    open3_wait($fhpid);
+
+    # indicate that system is accessible
+    print "args=shell host=$host", ($pbs ? " pbs=1" : ""), "\n";
+}
+
+###################
+#### open3_get ####
+###################
+# run given command with STDIN/STDOUT/STDERR from/to given files
+# and return command output when requested
+sub open3_get {
+    my $files = shift;
+    my @args = @_;
+    my $fhpid = open3_run($files, @args);
+    return undef if (!defined $fhpid);
+    my $ifh;
+    if (!defined $files->[1]) {
+        $ifh = 1;
+    } elsif (scalar(@{$files}) == 3 && !defined $files->[2]) {
+        $ifh = 2;
+    }
+    my $out;
+    if ($ifh) {
+        $out .= $_ while (defined ($_ = $fhpid->[$ifh]->getline));
+    }
+    open3_wait($fhpid);
+    return $out;
+}
+
+###################
+#### open3_run ####
+###################
+# run given command with STDIN/STDOUT/STDERR either from/to given files
+# or from/to autocreated pipes and return associated file handles and pid
+sub open3_run {
+    my $files = shift;
+    my @args = @_;
+    if (scalar(@args) == 1) {
+        $args[0] =~ s/^\s+|\s+$//g;
+        @args = quotewords('\s+', 0, $args[0]);
+    }
+    my (@fh, @o3);
+    foreach my $i (0 .. scalar(@{$files}) - 1) {
+        my $dir = $i ? '>' : '<';
+        my $file = $files->[$i];
+        $file = File::Spec->devnull if ($file == -1);
+        if ($file) {
+            open($fh[$i], $dir, $file);
+            $o3[$i] = $dir . '&' . $fh[$i]->fileno;
+        } else {
+            $o3[$i] = gensym;
+            $fh[$i] = $o3[$i];
+        }
+    }
+    # combine stdout/stderr if nothing given for stderr
+    $o3[2] = $o3[1] if (scalar(@{$files}) == 2);
+    my $pid;
+    eval {$pid = IPC::Open3::open3(@o3, @args)};
+    if ($@ || !defined $pid) {
+        open3_wait([@fh]);
+        return undef;
+    } else {
+        $o3[0]->autoflush(1) if (ref $o3[0]);
+        return [@fh, $pid];
+    }
+}
+
+####################
+#### open3_wait ####
+####################
+# wait for processes and clean up handles created by open3_run
+sub open3_wait {
+    my $fhpid = shift;
+    return if (!defined $fhpid);
+    my $pid = pop(@{$fhpid});
+    close $_ foreach(@{$fhpid});
+    waitpid($pid, 0);
+}
+
+#############
+#### sum ####
+#############
+# output whether or not the hash given on STDIN matches the hash
+# computed for the file given on STDIN
+sub sum {
+    # adjust sizes to powers of 2
+    foreach my $key (qw(buffer-size split-size)) {
+        $opts{$key} = 1 if ($opts{$key} < 0);
+        my $tmp = $opts{$key};
+        my $new = 1;
+        $new <<= 1 while ($tmp >>= 1);
+        $opts{$key} = $new;
+    }
+
+    # scale sizes appropriately
+    $opts{'buffer-size'} <<= 20;
+    $opts{'split-size'} <<= 20;
+    $opts{'split-size'} = $opts{'buffer-size'}
+        if ($opts{'split-size'} < $opts{'buffer-size'});
+
+    my ($qi, $q, $qret, @sums);
+    if ($perl{threads} && $opts{threads} > 1) {
+        $q = Thread::Queue->new;
+        $qret = Thread::Queue->new;
+        $qi = 0;
+    }
+
+    # check hashes
+    while (my $line = <STDIN>) {
+        chomp $line;
+        my ($start, $stop, $partial);
+        if ($line =~ /^#mutil#(\d+)-(\d+)/) {
+            # hash specific file subset
+            $start = $1;
+            $stop = $2;
+            $partial = 1;
+        }
+        $line =~ s/^#mutil#[^#]*#//;
+        # ignore comment lines that do not contain mutil
+        next if ($line =~ /^#/);
+        if ($line =~ /^(\S+)\s.(.*)/) {
+            # lines contain a hex hash then two chars then file path
+            my ($hash0, $file) = ($1, $2);
+            # unescape according to md5sum input rules
+            $file =~ s/\\([\\n])/$1 eq "n" ? "\n" : "\\"/eg
+                if ($hash0 =~ s/^\\//);
+            # use file start if no start given
+            $start = 0 if (!defined $start);
+            # use file end if no end given
+            $stop = (stat($file))[7] if (!defined $stop);
+            if (!$perl{threads} || $opts{threads} <= 1) {
+                my $hash = sum1($file, $start, $stop);
+                sum_check($file, $hash0, $hash, $start, $stop, $partial);
+                next;
+            }
+            my $i = 0;
+            for (my $x1 = $start; $x1 == $start || $x1 < $stop;
+                    $x1 += $opts{'split-size'}) {
+                my $x2 = min($x1 + $opts{'split-size'}, $stop);
+                $q->enqueue([$qi, $i++, $file, $x1, $x2]);
+            }
+            push(@sums, [$file, $hash0, [], $start, $stop, $partial]);
+            $qi++;
+        }
+    }
+
+    return if (!$perl{threads} || $opts{threads} <= 1);
+    # choose min of specified threads minus self and amount of work
+    my $nthr = min($opts{threads} - 1, $q->pending);
+    my $dqsum = sub {
+        while (defined (my $sum = $q->dequeue_nb)) {
+            my ($qi, $i, $file, $x1, $x2) = @{$sum};
+            my $hash = sum1($file, $x1, $x2);
+            $qret->enqueue([$qi, $i, $hash]);
+        }
+    };
+    my @threads = map {threads->create($dqsum)} (1 .. $nthr);
+    # ensure work gets done even if thread creation fails
+    &$dqsum();
+    foreach (@threads) {
+        $_->join if ($_);
+    }
+    # append any error messages back to original ref text
+    while (defined (my $sumret = $qret->dequeue_nb)) {
+        my ($qi, $i, $hash) = @{$sumret};
+        $sums[$qi]->[2]->[$i] = $hash;
+    }
+    foreach my $sum (@sums) {
+        $sum->[2] = join("", @{$sum->[2]});
+        sum_check(@{$sum});
+    }
+}
+
+##############
+#### sum1 ####
+##############
+# return hex hash of given file between given start and stop
+sub sum1 {
+    my ($file, $start, $stop) = @_;
+    my ($hash, $fh);
+    if (open($fh, '<', $file)) {
+        if ($start == $stop) {
+            # compute empty hex hash
+            $hash .= unpack("H*", $opts{hash_ctx}->digest);
+        } else {
+            # compute concatenated list of hex hashes for each split
+            for (my $x1 = $start; $x1 < $stop; $x1 += $opts{'split-size'}) {
+                my $x2 = min($x1 + $opts{'split-size'}, $stop);
+                sysseek($fh, $x1, 0) or
+                    print STDERR "Unable to seek '$file': $!\n";
+                my ($buf, $ctx, $total) = ("", $opts{hash_ctx}->clone, 0);
+                while ($total < $x2 - $x1) {
+                    # read data into buffer
+                    my $n = sysread($fh, $buf,
+                        min($opts{'buffer-size'}, $x2 - $x1 - $total));
+                    print STDERR "Unable to read '$file': $!\n" if (!defined $n);
+                    last if (!$n);
+                    last if (!$n);
+                    # add data to hash
+                    $ctx->add($buf);
+                    $total += $n;
+                }
+                $hash .= unpack("H*", $ctx->digest);
+            }
+        }
+        close $fh;
+    } else {
+        print STDERR "Unable to open '$file'\n";
+    }
+    return $hash;
+}
+
+###################
+#### sum_check ####
+###################
+# output whether or not the given file's two given hashes match in the
+# given range
+sub sum_check {
+    my ($file, $hash0, $hash, $start, $stop, $partial) = @_;
+    print "$file: ";
+    if ($hash eq $hash0) {
+        # computed hash matches given hash
+        print "OK";
+        print ",$start-$stop" if ($partial);
+    } else {
+        # computed hash differs from given hash
+        print "FAILED";
+        if (defined $stop) {
+            # output which splits of file differed
+            my $i = 0;
+            for (my $x1 = $start; $x1 < $stop; $x1 += $opts{'split-size'}) {
+                my $x2 = min($x1 + $opts{'split-size'}, $stop);
+                if (substr($hash, $i * $opts{hash_size}, $opts{hash_size}) ne
+                        substr($hash0, $i * $opts{hash_size}, $opts{hash_size})) {
+                    print ",", $x1, "-", $x2;
+                }
+                $i++;
+            }
+        } elsif ($partial) {
+            # output portion of file that differed
+            print ",$start-$stop";
+        }
+    }
+    print "\n";
+}
+
+#######################
+#### tar_canonpath ####
+#######################
+# return given path logically cleaned of . and .. and stripped of leading ..
+sub tar_canonpath {
+    my $path = shift;
+    my $abs = $path =~ /^\//;
+    my @dirs = File::Spec->splitdir($path);
+    for (my $i = 0; $i < scalar(@dirs); $i++) {
+        if ($dirs[$i] eq '.' || $dirs[$i] eq '') {
+            # ./foo becomes foo, foo//bar becomes foo/bar
+            splice(@dirs, $i--, 1);
+        } elsif ($dirs[$i] ne '..' && $dirs[$i + 1] eq '..') {
+            # foo/../bar becomes bar
+            splice(@dirs, $i, 2);
+            $i -= 2;
+        }
+    }
+    # remove leading ..
+    shift @dirs while ($dirs[0] eq '..');
+    # make path absolute if it was originally
+    unshift(@dirs, "/") if ($abs);
+    return File::Spec->catdir(@dirs);
+}
+
+##################
+#### unescape ####
+##################
+# return uri-unescaped version of given string
+sub unescape {
+    my $text = shift;
+    $text =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/eg if (defined $text);
+    return $text;
+}
+
+#######################
+#### verify_buffer ####
+#######################
+sub verify_buffer {
+    my ($sopts, $buf, $n_read_total) = @_;
+    my $n_hash = 0;
+    while ($sopts->{n_hash_total} + $sopts->{split_size} <= $n_read_total) {
+        verify_buffer_leaf($sopts, substr($buf, $n_hash,
+            $sopts->{split_size} - $sopts->{hash_ctx_len}));
+        $n_hash += $sopts->{split_size} - $sopts->{hash_ctx_len};
+        $sopts->{hash_ctx_len} = 0;
+        $sopts->{n_hash_total} += $sopts->{split_size};
+    }
+    if ($n_read_total >= $sopts->{length}) {
+        # last iteration
+        if ($n_read_total > $sopts->{n_hash_total}) {
+            verify_buffer_leaf($sopts, substr($buf, $n_hash,
+                $n_read_total - $sopts->{n_hash_total} - $sopts->{hash_ctx_len}));
+        }
+    } else {
+        # store in hash for next iteration
+        if ($n_read_total - $sopts->{n_hash_total} > 0) {
+            $sopts->{hash_ctx}->add(substr($buf, $n_hash,
+                $n_read_total - $sopts->{n_hash_total} - $sopts->{hash_ctx_len}));
+        }
+        $sopts->{hash_ctx_len} = $n_read_total - $sopts->{n_hash_total};
+    }
+}
+
+###########################
+#### verify_buffer_end ####
+###########################
+sub verify_buffer_end {
+    my ($sopts, $file, $offset) = @_;
+    # push empty hash onto stack if stack empty
+    push(@{$sopts->{stack}}, $sopts->{hash_ctx}->digest)
+        if (scalar(@{$sopts->{stack}}) == 0);
+    my $hash = "#mutil#";
+    $hash .= $offset . "-" . ($offset + $sopts->{length}) if ($offset);
+    $hash .= "#";
+    $hash .= "\\" if ($file =~ /\\|\n/);
+    $hash .= join("", map {unpack("H*", $_)} @{$sopts->{stack}});
+    return $hash;
+}
+
+############################
+#### verify_buffer_leaf ####
+############################
+sub verify_buffer_leaf {
+    my ($sopts, $buf) = @_;
+    my $buf_len = length $buf;
+    if ($sopts->{hash_ctx_len} + $buf_len > 0 ||
+            $sopts->{n_hash_total} == 0) {
+        # something to hash or zero-length buffer
+        # compute hash of block [start, end)
+        $sopts->{hash_ctx}->add($buf) if ($buf_len > 0);
+        # store hash on stack
+        push(@{$sopts->{stack}}, $sopts->{hash_ctx}->digest);
+    }
+}
+
+#####################
+#### verify_init ####
+#####################
+sub verify_init {
+    my %sopts = (
+        buffer_size => $opts{buffer},
+        hash_ctx => Digest::MD5->new,
+        split_size => $opts{'split-size'},
+        stack => [],
+        @_,
+    );
+
+    # adjust sizes to powers of 2
+    foreach my $key (qw(buffer_size split_size)) {
+        $sopts{$key} = 1 if ($sopts{$key} < 0);
+        my $tmp = $sopts{$key};
+        my $new = 1;
+        $new <<= 1 while ($tmp >>= 1);
+        $sopts{$key} = $new;
+    }
+
+    # scale sizes appropriately
+    $sopts{buffer_size} <<= 20;
+    $sopts{split_size} <<= 20;
+    $sopts{split_size} = $sopts{buffer_size}
+        if ($sopts{split_size} < $sopts{buffer_size});
+
+    return \%sopts;
+}
